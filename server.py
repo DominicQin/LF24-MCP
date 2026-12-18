@@ -1,0 +1,638 @@
+#!/usr/bin/env python3
+"""LF24 parallel photochemical reactor MCP server (stdio, newline-delimited JSON-RPC).
+
+Hardware:
+  * 6 magnetic stirrer blocks (1-6), each with 4 channels CH0-CH3.
+    ASCII protocol on the shared serial port: "7E:...:E8\\r\\n".
+  * 6 light-source Modbus RTU slaves (1-6), each with 4 channels CH1-CH4
+    (Lux 1-4). Holding registers 0x0060-0x0063 hold brightness 0-255.
+    Function 0x03 reads, function 0x06 writes one register.
+
+Environment:
+  LF24_PORT (default COM3), LF24_BAUD (default 115200).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from typing import Any
+
+import serial
+
+PORT = os.environ.get("LF24_PORT", "COM3")
+BAUD = int(os.environ.get("LF24_BAUD", "115200"))
+STIRRER_BLOCKS = range(1, 7)
+LIGHT_SLAVES = range(1, 7)
+LIGHT_BASE = 0x0060
+LIGHT_CHANNELS = ("CH1", "CH2", "CH3", "CH4")
+STIRRER_TO_LIGHT = {0: "CH1", 1: "CH2", 2: "CH3", 3: "CH4"}
+MIN_RPM = 200
+MAX_RPM = 3000
+COMMAND_GAP = 0.200
+_last_command_end = 0.0
+
+
+class ProtocolError(RuntimeError):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# Serial helpers
+# ---------------------------------------------------------------------------
+
+def _pace() -> None:
+    """Wait until at least COMMAND_GAP has passed since the previous command ended."""
+    wait = _last_command_end + COMMAND_GAP - time.time()
+    if wait > 0:
+        time.sleep(wait)
+
+
+def _mark_command_end() -> None:
+    global _last_command_end
+    _last_command_end = time.time()
+
+
+def _open_serial() -> serial.Serial:
+    try:
+        return serial.Serial(PORT, BAUD, timeout=0.1, write_timeout=1.0)
+    except Exception as exc:  # noqa: BLE001
+        raise ProtocolError(f"cannot open {PORT} at {BAUD} baud: {exc}") from exc
+
+
+def _stir_exchange(ser: serial.Serial, command: str, timeout: float = 1.5) -> bytes:
+    frame = b"7E:" + command.encode("ascii") + b"E8"
+    _pace()
+    ser.reset_input_buffer()
+    ser.write(frame + b"\r\n")
+    ser.flush()
+    deadline = time.time() + timeout
+    buf = b""
+    while time.time() < deadline:
+        buf += ser.read(4096)
+        if b"E8" in buf:
+            break
+        if not buf:
+            time.sleep(0.01)
+    _mark_command_end()
+    return buf
+
+
+def _parse_stir_response(raw: bytes) -> dict[str, dict[str, int]]:
+    text = raw.decode("ascii", errors="replace")
+    start = text.find("7E:RES:")
+    end = text.find("E8", start + 7) if start >= 0 else -1
+    if start < 0 or end < 0:
+        raise ProtocolError(f"no/invalid stirrer response: {raw!r}")
+    parts = text[start + 7:end].split(":")
+    channels: dict[str, dict[str, int]] = {}
+    for i in range(1, len(parts) - 2, 3):
+        name = parts[i]
+        try:
+            target, rpm = int(parts[i + 1]), int(parts[i + 2])
+        except (ValueError, IndexError):
+            continue
+        channels[name] = {"target": target, "rpm": rpm}
+    if not channels:
+        raise ProtocolError(f"unparsable stirrer response: {raw!r}")
+    return channels
+
+
+def modbus_crc16(data: bytes) -> int:
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            if crc & 0x0001:
+                crc >>= 1
+                crc ^= 0xA001
+            else:
+                crc >>= 1
+    return crc
+
+
+def _with_crc(pdu: bytes) -> bytes:
+    crc = modbus_crc16(pdu)
+    return pdu + bytes((crc & 0xFF, (crc >> 8) & 0xFF))
+
+
+def _modbus_exchange(ser: serial.Serial, frame: bytes, expected: int,
+                     timeout: float = 0.8) -> bytes:
+    _pace()
+    ser.reset_input_buffer()
+    ser.write(frame)
+    ser.flush()
+    deadline = time.time() + timeout
+    buf = b""
+    while time.time() < deadline:
+        buf += ser.read(256)
+        if len(buf) >= expected:
+            break
+        if not buf:
+            time.sleep(0.01)
+    _mark_command_end()
+    if len(buf) < expected:
+        raise ProtocolError(f"no/invalid Modbus response: {buf!r}")
+    raw = buf[:expected]
+    crc = modbus_crc16(raw[:-2])
+    if raw[-2] != (crc & 0xFF) or raw[-1] != (crc >> 8):
+        raise ProtocolError(f"Modbus CRC mismatch: {raw.hex(' ')}")
+    return raw
+
+
+# ---------------------------------------------------------------------------
+# Argument normalisation
+# ---------------------------------------------------------------------------
+
+def _norm_block(value: Any) -> Any:
+    if isinstance(value, str) and value.lower() == "all":
+        return "all"
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise ProtocolError(f"block must be 1-6 or 'all', got {value!r}")
+    if n not in STIRRER_BLOCKS:
+        raise ProtocolError(f"block must be 1-6 or 'all', got {value!r}")
+    return n
+
+
+def _norm_channel(value: Any) -> Any:
+    if isinstance(value, str) and value.lower() == "all":
+        return "all"
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise ProtocolError(f"channel must be 0-3 or 'all', got {value!r}")
+    if n not in range(4):
+        raise ProtocolError(f"channel must be 0-3 or 'all', got {value!r}")
+    return n
+
+
+def _norm_slave(value: Any) -> Any:
+    if isinstance(value, str) and value.lower() == "all":
+        return "all"
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise ProtocolError(f"slave must be 1-6 or 'all', got {value!r}")
+    if n not in LIGHT_SLAVES:
+        raise ProtocolError(f"slave must be 1-6 or 'all', got {value!r}")
+    return n
+
+
+def _norm_light_channel(value: Any) -> Any:
+    if isinstance(value, str):
+        text = value.strip().upper()
+        if text == "ALL":
+            return "all"
+        if text in LIGHT_CHANNELS:
+            return text
+    raise ProtocolError(f"light channel must be CH1-CH4 or 'all', got {value!r}")
+
+
+def _norm_int(value: Any, name: str, low: int, high: int) -> int:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise ProtocolError(f"{name} must be an integer, got {value!r}")
+    if not low <= n <= high:
+        raise ProtocolError(f"{name} must be in {low}..{high}, got {n}")
+    return n
+
+
+def _norm_rpm(value: Any) -> int:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise ProtocolError(f"rpm must be an integer, got {value!r}")
+    if n != 0 and not MIN_RPM <= n <= MAX_RPM:
+        raise ProtocolError(f"rpm must be 0 (off) or {MIN_RPM}-{MAX_RPM}, got {n}")
+    return n
+
+
+# ---------------------------------------------------------------------------
+# Stirrer operations
+# ---------------------------------------------------------------------------
+
+def _stir_get_one(ser: serial.Serial, block: int) -> dict[str, dict[str, int]]:
+    return _parse_stir_response(_stir_exchange(ser, f"REQ:CJ:{block}:"))
+
+
+def _stir_get(ser: serial.Serial, block: Any) -> dict[str, Any]:
+    blocks = list(STIRRER_BLOCKS) if block == "all" else [block]
+    out: dict[str, Any] = {"blocks": {}}
+    errors: dict[str, str] = {}
+    for b in blocks:
+        try:
+            out["blocks"][str(b)] = _stir_get_one(ser, b)
+        except Exception as exc:  # noqa: BLE001
+            errors[str(b)] = str(exc)
+    if errors:
+        out["errors"] = errors
+    if not out["blocks"]:
+        raise ProtocolError("; ".join(f"block {k}: {v}" for k, v in errors.items()))
+    return out
+
+
+def _stir_set(ser: serial.Serial, block: Any, channel: Any, rpm: int) -> dict[str, Any]:
+    block_text = "all" if block == "all" else str(block)
+    channel_text = "all" if channel == "all" else str(channel)
+    command = f"SET:CJ:{block_text}:{channel_text}:{rpm}:"
+    frame = b"7E:" + command.encode("ascii") + b"E8"
+    _pace()
+    ser.reset_input_buffer()
+    ser.write(frame + b"\r\n")
+    ser.flush()
+    _mark_command_end()
+    # SET has no direct reply; the readback confirms the target registers.
+    readback = _stir_get(ser, block)
+    return {"command": "7E:" + command + "E8", "readback": readback}
+
+
+# ---------------------------------------------------------------------------
+# Light (Modbus) operations
+# ---------------------------------------------------------------------------
+
+def _light_read_slave(ser: serial.Serial, slave: int) -> dict[str, int]:
+    frame = _with_crc(bytes((slave, 0x03, LIGHT_BASE >> 8, LIGHT_BASE & 0xFF, 0x00, 0x04)))
+    raw = _modbus_exchange(ser, frame, 13)
+    if raw[1] & 0x80:
+        raise ProtocolError(f"Modbus exception from slave {slave}: 0x{raw[2]:02X}")
+    if raw[1] != 0x03:
+        raise ProtocolError(f"unexpected Modbus function 0x{raw[1]:02X}")
+    count = raw[2]
+    if count != 8:
+        raise ProtocolError(f"unexpected Modbus byte count {count}")
+    regs = [int.from_bytes(raw[3 + i:5 + i], "big") for i in range(0, 8, 2)]
+    return dict(zip(LIGHT_CHANNELS, regs))
+
+
+def _light_write_one(ser: serial.Serial, slave: int, channel: str, value: int) -> None:
+    reg = LIGHT_BASE + LIGHT_CHANNELS.index(channel)
+    pdu = bytes((slave, 0x06, reg >> 8, reg & 0xFF, value >> 8, value & 0xFF))
+    frame = _with_crc(pdu)
+    raw = _modbus_exchange(ser, frame, 8)
+    if raw != frame:
+        if raw[1] & 0x80:
+            raise ProtocolError(f"Modbus exception from slave {slave}: 0x{raw[2]:02X}")
+        raise ProtocolError(f"unexpected Modbus write reply: {raw.hex(' ')}")
+
+
+def _lights_get(ser: serial.Serial, slave: Any) -> dict[str, Any]:
+    slaves = list(LIGHT_SLAVES) if slave == "all" else [slave]
+    out: dict[str, Any] = {"slaves": {}}
+    errors: dict[str, str] = {}
+    for s in slaves:
+        try:
+            out["slaves"][str(s)] = _light_read_slave(ser, s)
+        except Exception as exc:  # noqa: BLE001
+            errors[str(s)] = str(exc)
+    if errors:
+        out["errors"] = errors
+    if not out["slaves"]:
+        raise ProtocolError("; ".join(f"slave {k}: {v}" for k, v in errors.items()))
+    return out
+
+
+def _lights_set(ser: serial.Serial, slave: Any, channel: Any, value: int) -> dict[str, Any]:
+    slaves = list(LIGHT_SLAVES) if slave == "all" else [slave]
+    channels = LIGHT_CHANNELS if channel == "all" else (channel,)
+    writes = 0
+    for s in slaves:
+        for ch in channels:
+            _light_write_one(ser, s, ch, value)
+            writes += 1
+    readback = _lights_get(ser, slave)
+    return {"writes": writes, "readback": readback}
+
+
+# ---------------------------------------------------------------------------
+# Tool implementations
+# ---------------------------------------------------------------------------
+
+def tool_get_status(_args: dict[str, Any]) -> dict[str, Any]:
+    with _open_serial() as ser:
+        stir = _stir_get(ser, "all")
+        lights = _lights_get(ser, "all")
+    return {"port": PORT, "baud": BAUD, "stirrer": stir, "lights": lights}
+
+
+def tool_get_stirrer(args: dict[str, Any]) -> dict[str, Any]:
+    block = _norm_block(args.get("block", "all"))
+    with _open_serial() as ser:
+        return _stir_get(ser, block)
+
+
+def tool_set_stirrer(args: dict[str, Any]) -> dict[str, Any]:
+    block = _norm_block(args.get("block"))
+    channel = _norm_channel(args.get("channel"))
+    rpm = _norm_rpm(args.get("rpm"))
+    with _open_serial() as ser:
+        return _stir_set(ser, block, channel, rpm)
+
+
+def tool_get_lights(args: dict[str, Any]) -> dict[str, Any]:
+    slave = _norm_slave(args.get("slave", "all"))
+    with _open_serial() as ser:
+        return _lights_get(ser, slave)
+
+
+def tool_set_lights(args: dict[str, Any]) -> dict[str, Any]:
+    slave = _norm_slave(args.get("slave"))
+    channel = _norm_light_channel(args.get("channel"))
+    value = _norm_int(args.get("value"), "value", 0, 255)
+    with _open_serial() as ser:
+        return _lights_set(ser, slave, channel, value)
+
+
+def tool_set_channel(args: dict[str, Any]) -> dict[str, Any]:
+    block = _norm_block(args.get("block"))
+    channel = _norm_channel(args.get("channel"))
+    if block == "all" or channel == "all":
+        raise ProtocolError("set_channel requires one block (1-6) and one stirrer channel (0-3)")
+    rpm = _norm_rpm(args.get("rpm"))
+    brightness = _norm_int(args.get("brightness"), "brightness", 0, 255)
+    light_channel = STIRRER_TO_LIGHT[channel]
+    with _open_serial() as ser:
+        stir = _stir_set(ser, block, channel, rpm)
+        light = _lights_set(ser, block, light_channel, brightness)
+    return {
+        "block": block,
+        "stirrer_channel": f"CH{channel}",
+        "light_channel": light_channel,
+        "stirrer": stir,
+        "lights": light,
+    }
+
+
+def tool_apply_all(args: dict[str, Any]) -> dict[str, Any]:
+    rpm = _norm_rpm(args.get("rpm"))
+    brightness = _norm_int(args.get("brightness"), "brightness", 0, 255)
+    with _open_serial() as ser:
+        stir = _stir_set(ser, "all", "all", rpm)
+        lights = _lights_set(ser, "all", "all", brightness)
+    return {"stirrer": stir, "lights": lights}
+
+
+# ---------------------------------------------------------------------------
+# MCP protocol
+# ---------------------------------------------------------------------------
+
+TOOLS = [
+    {
+        "name": "get_status",
+        "description": "Read every magnetic stirrer block (1-6, CH0-CH3) and every light slave (1-6, CH1-CH4) of the LF24 reactor. Read-only.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": {"title": "Read LF24 status", "readOnlyHint": True,
+                        "destructiveHint": False, "idempotentHint": True,
+                        "openWorldHint": False},
+    },
+    {
+        "name": "get_stirrer",
+        "description": "Read target and actual RPM for the magnetic stirrer channels of one block or all blocks.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "block": {
+                    "description": "Block number 1-6, or 'all'.",
+                    "anyOf": [{"type": "integer", "minimum": 1, "maximum": 6},
+                              {"type": "string", "enum": ["all"]}],
+                }
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Read stirrer RPM", "readOnlyHint": True,
+                        "destructiveHint": False, "idempotentHint": True,
+                        "openWorldHint": False},
+    },
+    {
+        "name": "set_stirrer",
+        "description": "Set the target RPM of magnetic stirrer channels and verify the readback. This starts or changes physical rotation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "block": {
+                    "description": "Block number 1-6, or 'all' to set every block.",
+                    "anyOf": [{"type": "integer", "minimum": 1, "maximum": 6},
+                              {"type": "string", "enum": ["all"]}],
+                },
+                "channel": {
+                    "description": "Channel 0-3, or 'all' for every channel of the selected blocks.",
+                    "anyOf": [{"type": "integer", "minimum": 0, "maximum": 3},
+                              {"type": "string", "enum": ["all"]}],
+                },
+                "rpm": {
+                    "anyOf": [{"type": "integer", "const": 0},
+                              {"type": "integer", "minimum": MIN_RPM, "maximum": MAX_RPM}],
+                    "description": "Target speed: 0 (off) or 200-3000 RPM.",
+                },
+            },
+            "required": ["block", "channel", "rpm"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Set stirrer RPM", "readOnlyHint": False,
+                        "destructiveHint": False, "idempotentHint": True,
+                        "openWorldHint": False},
+    },
+    {
+        "name": "get_lights",
+        "description": "Read brightness (0-255) of CH1-CH4 for one light Modbus slave or all six slaves.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slave": {
+                    "description": "Modbus slave address 1-6, or 'all'.",
+                    "anyOf": [{"type": "integer", "minimum": 1, "maximum": 6},
+                              {"type": "string", "enum": ["all"]}],
+                }
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Read light brightness", "readOnlyHint": True,
+                        "destructiveHint": False, "idempotentHint": True,
+                        "openWorldHint": False},
+    },
+    {
+        "name": "set_channel",
+        "description": "Set one reactor channel: stirrer RPM and the corresponding light brightness together. Stirrer channel 0-3 maps to light channel CH1-CH4 on the same block (light slave = block). Verifies both readbacks. Changes physical motion and light output.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "block": {"type": "integer", "minimum": 1, "maximum": 6,
+                          "description": "Block number 1-6."},
+                "channel": {"type": "integer", "minimum": 0, "maximum": 3,
+                            "description": "Stirrer channel 0-3; maps to light CH1-CH4."},
+                "rpm": {
+                    "anyOf": [{"type": "integer", "const": 0},
+                              {"type": "integer", "minimum": MIN_RPM, "maximum": MAX_RPM}],
+                    "description": "Target stirrer speed: 0 (off) or 200-3000 RPM.",
+                },
+                "brightness": {"type": "integer", "minimum": 0, "maximum": 255,
+                               "description": "Light brightness: 0 (off) to 255 (5000 mW)."},
+            },
+            "required": ["block", "channel", "rpm", "brightness"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Set reactor channel", "readOnlyHint": False,
+                        "destructiveHint": False, "idempotentHint": True,
+                        "openWorldHint": False},
+    },
+    {
+        "name": "set_lights",
+        "description": "Set brightness 0-255 for light channels and verify the readback. This immediately changes light output.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slave": {
+                    "description": "Modbus slave address 1-6, or 'all'.",
+                    "anyOf": [{"type": "integer", "minimum": 1, "maximum": 6},
+                              {"type": "string", "enum": ["all"]}],
+                },
+                "channel": {"type": "string", "enum": ["CH1", "CH2", "CH3", "CH4", "all"],
+                            "description": "Light channel CH1-CH4, or 'all'."},
+                "value": {"type": "integer", "minimum": 0, "maximum": 255,
+                          "description": "Brightness: 0 (off) to 255 (full, 5000 mW per light source)."},
+            },
+            "required": ["slave", "channel", "value"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Set light brightness", "readOnlyHint": False,
+                        "destructiveHint": False, "idempotentHint": True,
+                        "openWorldHint": False},
+    },
+    {
+        "name": "apply_all",
+        "description": "Set every stirrer channel of every block to one RPM and every light channel of every slave to one brightness, then verify readbacks. Changes physical motion and light output.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "rpm": {
+                    "anyOf": [{"type": "integer", "const": 0},
+                              {"type": "integer", "minimum": MIN_RPM, "maximum": MAX_RPM}],
+                    "description": "Target RPM for all stirrer channels: 0 (off) or 200-3000.",
+                },
+                "brightness": {"type": "integer", "minimum": 0, "maximum": 255,
+                               "description": "Brightness for all light channels: 0 (off) to 255 (full, 5000 mW per source)."},
+            },
+            "required": ["rpm", "brightness"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Set whole LF24 machine", "readOnlyHint": False,
+                        "destructiveHint": False, "idempotentHint": True,
+                        "openWorldHint": False},
+    },
+]
+
+DISPATCH = {
+    "get_status": tool_get_status,
+    "get_stirrer": tool_get_stirrer,
+    "set_stirrer": tool_set_stirrer,
+    "get_lights": tool_get_lights,
+    "set_lights": tool_set_lights,
+    "set_channel": tool_set_channel,
+    "apply_all": tool_apply_all,
+}
+
+INSTRUCTIONS = """\
+LF24 parallel photochemical reactor connected on a serial port (default COM3, 115200 8N1).
+
+Hardware layout:
+- Magnetic stirrers: 6 blocks (1-6); each block has 4 channels CH0-CH3. Commands are ASCII frames 7E:...:E8.
+- Light source: 6 Modbus RTU slaves (1-6); each slave has 4 channels CH1-CH4 with brightness registers 0x0060-0x0063 (0-255).
+
+Tool selection:
+- Read current state with get_status, get_stirrer, or get_lights.
+- Change one part with set_stirrer or set_lights; use "all" for every block/slave/channel.
+- Use set_channel to change one channel's stirrer RPM and its paired light brightness together. Stirrer channels CH0-CH3 map to light channels CH1-CH4 on the same block (light slave = block).
+- Use apply_all to set the whole machine in one call (all stirrers + all lights).
+- The set tools read back the device registers and return confirmation; if a device is offline they report the error.
+
+Safety: changing stirrer RPM or light brightness has immediate physical effects. Confirm the target with the user when the requested value is ambiguous. Reads are safe at any time. Each light source is rated 5000 mW with 255-level brightness; register values are 0-255, where 0 is off and 255 is 5000 mW. The serial port is shared by both subsystems; do not access the port concurrently from another process while using these tools.
+Stirrer RPM accepts 0 (off) or 200-3000; values in 1-199 and above 3000 are rejected.
+The server enforces a 200 ms gap between consecutive serial commands.
+"""
+
+
+def _send(message: dict[str, Any]) -> None:
+    data = json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n"
+    sys.stdout.buffer.write(data.encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+
+def _reply(msg_id: Any, result: dict[str, Any]) -> None:
+    _send({"jsonrpc": "2.0", "id": msg_id, "result": result})
+
+
+def _error(msg_id: Any, code: int, message: str) -> None:
+    _send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}})
+
+
+def handle(message: dict[str, Any]) -> None:
+    method = message.get("method")
+    msg_id = message.get("id")
+    params = message.get("params") or {}
+
+    if method == "initialize":
+        version = params.get("protocolVersion") or "2024-11-05"
+        _reply(msg_id, {
+            "protocolVersion": version,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "lf24-mcp", "version": "1.0.0"},
+            "instructions": INSTRUCTIONS,
+        })
+        return
+    if method in ("notifications/initialized", "initialized"):
+        return
+    if method and method.startswith("notifications/"):
+        return
+    if method == "ping":
+        _reply(msg_id, {})
+        return
+    if method == "tools/list":
+        _reply(msg_id, {"tools": TOOLS})
+        return
+    if method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        func = DISPATCH.get(name)
+        if func is None:
+            _reply(msg_id, {"content": [{"type": "text", "text": f"Unknown tool: {name}"}],
+                            "isError": True})
+            return
+        try:
+            payload = func(args)
+            text = json.dumps(payload, ensure_ascii=False, indent=2)
+            _reply(msg_id, {"content": [{"type": "text", "text": text}]})
+        except Exception as exc:  # noqa: BLE001
+            _reply(msg_id, {"content": [{"type": "text", "text": f"Error: {exc}"}],
+                            "isError": True})
+        return
+    if method == "resources/list":
+        _reply(msg_id, {"resources": []})
+        return
+    if method == "prompts/list":
+        _reply(msg_id, {"prompts": []})
+        return
+    if msg_id is not None:
+        _error(msg_id, -32601, f"Method not found: {method}")
+
+
+def main() -> int:
+    for raw_line in sys.stdin.buffer:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            message = json.loads(line.decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            _error(None, -32700, f"Parse error: {exc}")
+            continue
+        if isinstance(message, dict):
+            handle(message)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

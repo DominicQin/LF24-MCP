@@ -1,0 +1,17 @@
+- insert:
+    - id: lf24-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: lf24
+        transport: stdio
+        command: 'D:\esp\v6.0.1\tools\python\python.exe'
+        args:
+          - '-u'
+          - 'C:\Users\Dominic\Documents\deepseek-harness\default-workspace\lf24-mcp\server.py'
+        cwd: 'C:\Users\Dominic\Documents\deepseek-harness\default-workspace\lf24-mcp'
+        env:
+          LF24_PORT: 'COM3'
+          LF24_BAUD: '115200'
+        failOnStartupError: true
+        startupTimeoutMs: 20000
+        toolCallTimeoutMs: 30000

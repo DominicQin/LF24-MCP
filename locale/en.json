@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "LF24 reactor control",
+    "description": "Adds serial tools to read and control the LF24 parallel photochemical reactor: magnetic stirrer speeds (6 blocks, CH0-CH3) and light brightness (6 Modbus slaves, CH1-CH4, 0-255; each source is 5000 mW and 255 is full power). Tools appear as mcp__lf24__* and are available to every agent in this profile. Requires the reactor on COM3 at 115200 8N1 and Python with pyserial."
+  }
+}
