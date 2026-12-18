@@ -80,6 +80,8 @@ Linux/macOS 把 `LF24_PORT` 改为类似 `/dev/ttyUSB0`。路径必须使用绝�
 
 | 工具 | 作用 | 参数 |
 |---|---|---|
+| `scan_ports` | 扫描串口并探测 LF24 | `probe`：默认 `true` |
+| `select_port` | 切换当前 MCP 进程使用的串口 | `port`：如 `COM3` |
 | `get_status` | 读取全部磁搅与光源 | 无 |
 | `get_stirrer` | 读取磁搅转速 | `block`: 1–6 或 `"all"` |
 | `set_stirrer` | 设置磁搅目标转速 | `block`、`channel`（0–3 或 `"all"`）、`rpm`（`0` 或 `200–3000`） |
@@ -89,6 +91,8 @@ Linux/macOS 把 `LF24_PORT` 改为类似 `/dev/ttyUSB0`。路径必须使用绝�
 | `apply_all` | 设置整机所有磁搅与所有光源 | `rpm`、`brightness` |
 
 通道映射：磁搅 `CH0→CH1→CH2→CH3` 对应同一 Block 的光源 `CH1→CH2→CH3→CH4`，光源从站号等于 Block 号。
+
+串口选择：`select_port` 只对当前 MCP 服务器进程生效，重启后回到 `LF24_PORT`；永久修改请重新运行 `python install.py --port COMx`。
 
 ## 6. 指令节拍与安全
 

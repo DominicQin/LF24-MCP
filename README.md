@@ -39,6 +39,8 @@
 
 | 工具（完整名） | 作用 | 关键参数 |
 |---|---|---|
+| `mcp__lf24__scan_ports` | 扫描串口并可探测每个端口是否为 LF24 | `probe`：默认 `true`，设为 `false` 只列出端口 |
+| `mcp__lf24__select_port` | 选择并切换当前 MCP 进程使用的串口 | `port`：如 `COM3`、`/dev/ttyUSB0` |
 | `mcp__lf24__get_status` | 读取全部 6 个磁搅 Block 和 6 个光源从站 | 无 |
 | `mcp__lf24__get_stirrer` | 读取磁搅目标/实际转速 | `block`: 1–6 或 `"all"` |
 | `mcp__lf24__set_stirrer` | 设置磁搅目标转速 | `block`、`channel`（0–3 或 `"all"`）、`rpm` |
@@ -48,6 +50,8 @@
 | `mcp__lf24__apply_all` | 设置整机：全部磁搅转速 + 全部光源亮度 | `rpm`、`brightness` |
 
 **通道对应关系：** 磁搅通道 `CH0–CH3` 与同一 Block 的光源 `CH1–CH4` 一一对应（`CH0→CH1`、`CH1→CH2`、`CH2→CH3`、`CH3→CH4`），光源从站号等于 Block 号。`set_channel` 会按此映射同时设置磁搅和对应光源。
+
+**串口扫描与选择：** 先调用 `scan_ports` 查看端口和 `lf24` 探测结果，再调用 `select_port` 切换。切换只对当前 MCP 服务器进程生效，重启后回到 `LF24_PORT` 配置值；需要永久修改时运行 `python install.py --port COMx` 并重新加载插件。
 
 ### 示例
 
@@ -114,7 +118,7 @@
 - **工具报空响应**：确认反应器已上电、串口为 COM3，且没有其他程序占用串口。
 - **所有数值突然归零/出现 `AT32F421 FreeModbus RTU ... System Ready!`**：设备发生复位。等待数秒，重新读取状态，并在需要时重新下发设定。
 - **工具没有出现**：确认 bundle 已安装并启用，然后在新会话或重载配置后检查 `mcp__lf24__*`。
-- **更换串口**：修改 `cordis.patch.yml` 中的 `LF24_PORT`，通过插件管理器重新加载该行。
+- **更换串口**：临时切换用 `select_port`；永久修改用 `python install.py --port COMx` 更新 `cordis.patch.yml`，然后重新加载插件行。
 
 ## 文件
 

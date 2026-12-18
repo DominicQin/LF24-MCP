@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 from typing import Any
 
 import serial
+from serial.tools import list_ports
 
 PORT = os.environ.get("LF24_PORT", "COM3")
 BAUD = int(os.environ.get("LF24_BAUD", "115200"))
@@ -60,6 +62,78 @@ def _open_serial() -> serial.Serial:
         return serial.Serial(PORT, BAUD, timeout=0.1, write_timeout=1.0)
     except Exception as exc:  # noqa: BLE001
         raise ProtocolError(f"cannot open {PORT} at {BAUD} baud: {exc}") from exc
+
+
+def _port_sort_key(device: str) -> tuple[int, Any]:
+    match = re.search(r"(\d+)$", device)
+    return (0, int(match.group(1))) if match else (1, device)
+
+
+def _list_serial_ports() -> list[dict[str, Any]]:
+    ports: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for info in list_ports.comports():
+        seen.add(info.device)
+        ports.append({
+            "device": info.device,
+            "description": info.description,
+            "hwid": info.hwid,
+            "manufacturer": getattr(info, "manufacturer", None),
+            "product": getattr(info, "product", None),
+            "serial_number": getattr(info, "serial_number", None),
+            "location": getattr(info, "location", None),
+        })
+    if sys.platform == "win32":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                r"HARDWARE\DEVICEMAP\SERIALCOMM") as key:
+                index = 0
+                while True:
+                    try:
+                        name, value, _ = winreg.EnumValue(key, index)
+                    except OSError:
+                        break
+                    index += 1
+                    if value in seen:
+                        continue
+                    seen.add(value)
+                    ports.append({
+                        "device": value,
+                        "description": f"Registry: {name}",
+                        "hwid": "",
+                        "manufacturer": None,
+                        "product": None,
+                        "serial_number": None,
+                        "location": None,
+                    })
+        except OSError:
+            pass
+    ports.sort(key=lambda item: _port_sort_key(item["device"]))
+    return ports
+
+
+def _probe_port(device: str, timeout: float = 0.5) -> dict[str, Any]:
+    result: dict[str, Any] = {"stirrer": False, "light": False,
+                              "lf24": False, "error": None}
+    try:
+        with serial.Serial(device, BAUD, timeout=0.05, write_timeout=0.5) as ser:
+            try:
+                raw = _stir_exchange(ser, "REQ:CJ:1:", timeout=timeout)
+                result["stirrer"] = b"7E:RES:" in raw
+            except Exception as exc:  # noqa: BLE001
+                result["error"] = str(exc)
+            if not result["stirrer"]:
+                try:
+                    _light_read_slave(ser, 1)
+                    result["light"] = True
+                except Exception as exc:  # noqa: BLE001
+                    if result["error"] is None:
+                        result["error"] = str(exc)
+    except Exception as exc:  # noqa: BLE001
+        result["error"] = str(exc)
+    result["lf24"] = result["stirrer"] or result["light"]
+    return result
 
 
 def _stir_exchange(ser: serial.Serial, command: str, timeout: float = 1.5) -> bytes:
@@ -319,6 +393,41 @@ def tool_get_status(_args: dict[str, Any]) -> dict[str, Any]:
     return {"port": PORT, "baud": BAUD, "stirrer": stir, "lights": lights}
 
 
+def tool_scan_ports(args: dict[str, Any]) -> dict[str, Any]:
+    probe = bool(args.get("probe", True))
+    ports = _list_serial_ports()
+    for item in ports:
+        item["current"] = item["device"].upper() == PORT.upper()
+        if probe:
+            item.update(_probe_port(item["device"]))
+    return {"current_port": PORT, "baud": BAUD, "ports": ports}
+
+
+def tool_select_port(args: dict[str, Any]) -> dict[str, Any]:
+    global PORT
+    requested = args.get("port")
+    if not isinstance(requested, str) or not requested.strip():
+        raise ProtocolError("port must be a non-empty string, e.g. 'COM3' or '/dev/ttyUSB0'")
+    port = requested.strip()
+    try:
+        with serial.Serial(port, BAUD, timeout=0.1, write_timeout=0.5):
+            pass
+    except Exception as exc:  # noqa: BLE001
+        raise ProtocolError(f"cannot open {port} at {BAUD} baud: {exc}") from exc
+    previous = PORT
+    PORT = port
+    probe = _probe_port(port)
+    result: dict[str, Any] = {
+        "previous_port": previous,
+        "current_port": PORT,
+        "baud": BAUD,
+        "probe": probe,
+    }
+    if not probe.get("lf24"):
+        result["warning"] = "port selected, but no LF24 response was detected; check power, cable, and port"
+    return result
+
+
 def tool_get_stirrer(args: dict[str, Any]) -> dict[str, Any]:
     block = _norm_block(args.get("block", "all"))
     with _open_serial() as ser:
@@ -386,6 +495,40 @@ TOOLS = [
         "description": "Read every magnetic stirrer block (1-6, CH0-CH3) and every light slave (1-6, CH1-CH4) of the LF24 reactor. Read-only.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": {"title": "Read LF24 status", "readOnlyHint": True,
+                        "destructiveHint": False, "idempotentHint": True,
+                        "openWorldHint": False},
+    },
+    {
+        "name": "scan_ports",
+        "description": "List available serial ports with device metadata. With probe=true (default), open each port and send a read-only LF24 stirrer REQ and Modbus light read to detect the reactor.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "probe": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Probe each port for an LF24 device. False lists ports only.",
+                }
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Scan serial ports", "readOnlyHint": True,
+                        "destructiveHint": False, "idempotentHint": True,
+                        "openWorldHint": False},
+    },
+    {
+        "name": "select_port",
+        "description": "Change the active serial port for all subsequent LF24 tool calls in this MCP server process. Verifies the port opens, probes for LF24, and warns if no response. Selection is not persisted across server restarts; set LF24_PORT in config or rerun install.py for a persistent default.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "port": {"type": "string",
+                         "description": "Serial port name, e.g. 'COM3' or '/dev/ttyUSB0'."}
+            },
+            "required": ["port"],
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Select serial port", "readOnlyHint": False,
                         "destructiveHint": False, "idempotentHint": True,
                         "openWorldHint": False},
     },
@@ -527,6 +670,8 @@ TOOLS = [
 
 DISPATCH = {
     "get_status": tool_get_status,
+    "scan_ports": tool_scan_ports,
+    "select_port": tool_select_port,
     "get_stirrer": tool_get_stirrer,
     "set_stirrer": tool_set_stirrer,
     "get_lights": tool_get_lights,
@@ -543,6 +688,8 @@ Hardware layout:
 - Light source: 6 Modbus RTU slaves (1-6); each slave has 4 channels CH1-CH4 with brightness registers 0x0060-0x0063 (0-255).
 
 Tool selection:
+- Use scan_ports to list serial ports and probe each for the LF24 (read-only).
+- Use select_port to switch the active serial port for all subsequent calls in this server process; the selection resets to LF24_PORT on restart.
 - Read current state with get_status, get_stirrer, or get_lights.
 - Change one part with set_stirrer or set_lights; use "all" for every block/slave/channel.
 - Use set_channel to change one channel's stirrer RPM and its paired light brightness together. Stirrer channels CH0-CH3 map to light channels CH1-CH4 on the same block (light slave = block).
