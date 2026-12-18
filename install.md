@@ -70,8 +70,8 @@ Linux/macOS 把 `LF24_PORT` 改为类似 `/dev/ttyUSB0`。路径必须使用绝�
 - `pyserial`（`requirements.txt`）
 - 串口：默认 `COM3`，`115200 8N1`
 - 设备：LF24 平行光化学反应器
-  - 磁搅：6 个 Block（1–6），每个 Block 4 路 CH0–CH3
-  - 光源：6 个 Modbus RTU 从站（1–6），每个从站 4 路 CH1–CH4
+  - 6 个区块（Block 1–6），每个区块包含 1 块磁搅板和 1 块光源控制板
+  - 两种板均为 4 路通道 CH1–CH4；光源板 Modbus 从站号 = 区块号
   - 每路光源最大 5000 mW，255 级控制，寄存器值 0–255
 
 修改串口不需要改 `server.py`，重新运行 `install.py --port COMx --baud 115200` 即可。
@@ -80,17 +80,18 @@ Linux/macOS 把 `LF24_PORT` 改为类似 `/dev/ttyUSB0`。路径必须使用绝�
 
 | 工具 | 作用 | 参数 |
 |---|---|---|
+| `get_device_guide` | 返回设备拓扑和完整操作介绍 | 无 |
 | `scan_ports` | 扫描串口并探测 LF24 | `probe`：默认 `true` |
 | `select_port` | 切换当前 MCP 进程使用的串口 | `port`：如 `COM3` |
 | `get_status` | 读取全部磁搅与光源 | 无 |
 | `get_stirrer` | 读取磁搅转速 | `block`: 1–6 或 `"all"` |
-| `set_stirrer` | 设置磁搅目标转速 | `block`、`channel`（0–3 或 `"all"`）、`rpm`（`0` 或 `200–3000`） |
+| `set_stirrer` | 设置磁搅目标转速 | `block`、`channel`（1–4 或 `"all"`）、`rpm`（`0` 或 `200–3000`） |
 | `get_lights` | 读取光源亮度 | `slave`: 1–6 或 `"all"` |
 | `set_lights` | 设置光源亮度 | `slave`、`channel`（`CH1`–`CH4` 或 `"all"`）、`value`（0–255） |
-| `set_channel` | 同时设置一个通道的磁搅与对应光源 | `block`（1–6）、`channel`（搅拌 0–3）、`rpm`、`brightness`（0–255） |
+| `set_channel` | 同时设置同一区块同一通道的磁搅与光源 | `block`（1–6）、`channel`（1–4）、`rpm`、`brightness`（0–255） |
 | `apply_all` | 设置整机所有磁搅与所有光源 | `rpm`、`brightness` |
 
-通道映射：磁搅 `CH0→CH1→CH2→CH3` 对应同一 Block 的光源 `CH1→CH2→CH3→CH4`，光源从站号等于 Block 号。
+通道约定：MCP 所有输入输出统一使用 CH1–CH4。每个区块的磁搅板和光源板相同编号为同一通道；底层磁搅协议使用 CH0–CH3，MCP 自动转换（MCP CH1 = 硬件 CH0）。
 
 串口选择：`select_port` 只对当前 MCP 服务器进程生效，重启后回到 `LF24_PORT`；永久修改请重新运行 `python install.py --port COMx`。
 

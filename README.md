@@ -4,12 +4,14 @@
 
 > 远程拉库安装、注册到 DSH 或其他 MCP 客户端：见 [install.md](install.md)。
 
-设备由两套子系统组成，共用同一个串口（默认 `COM3`，115200 8N1）：
+设备由 **6 个区块（Block 1–6）**组成。每个区块包含 **1 块磁搅板 + 1 块光源控制板**；两种板都有 4 个通道 **CH1–CH4**，共用同一个串口（默认 `COM3`，115200 8N1）：
 
 | 子系统 | 规格 | 协议 |
 |---|---|---|
-| 磁搅主板 | 6 个 Block（1–6），每个 Block 4 个通道 CH0–CH3 | ASCII 帧 `7E:...:E8\r\n` |
-| 光源控制 | 6 个 Modbus RTU 从站（1–6），每个从站 4 路 CH1–CH4；每路最大 5000 mW，255 级亮度控制 | Modbus RTU，功能码 `0x03`/`0x06`，寄存器 `0x0060`–`0x0063` |
+| 磁搅板 | 每个 Block 1 块，4 个通道 CH1–CH4 | ASCII 帧 `7E:...:E8\r\n` |
+| 光源控制板 | 每个 Block 1 块（Modbus 从站号 = Block 号），4 个通道 CH1–CH4；每路最大 5000 mW，255 级亮度控制 | Modbus RTU，功能码 `0x03`/`0x06`，寄存器 `0x0060`–`0x0063` |
+
+**通道编号统一：** MCP、本文档和工具参数中的所有通道都使用 **CH1–CH4**。底层磁搅板串口帧仍使用 CH0–CH3，MCP 服务器自动换算（MCP CH1 = 硬件 CH0，…，MCP CH4 = 硬件 CH3）。
 
 **光源亮度：** 每路光源最大功率为 **5000 mW**，采用 **255 级**控制；Modbus 寄存器值范围 **0–255**，`0` 为关闭，`255` 为满功率（5000 mW）。按线性换算每级约 **19.6 mW**（5000 / 255，估算值，实际输出以设备为准）。
 
@@ -39,17 +41,18 @@
 
 | 工具（完整名） | 作用 | 关键参数 |
 |---|---|---|
+| `mcp__lf24__get_device_guide` | 返回设备拓扑和完整操作介绍 | 无 |
 | `mcp__lf24__scan_ports` | 扫描串口并可探测每个端口是否为 LF24 | `probe`：默认 `true`，设为 `false` 只列出端口 |
 | `mcp__lf24__select_port` | 选择并切换当前 MCP 进程使用的串口 | `port`：如 `COM3`、`/dev/ttyUSB0` |
-| `mcp__lf24__get_status` | 读取全部 6 个磁搅 Block 和 6 个光源从站 | 无 |
+| `mcp__lf24__get_status` | 读取全部 6 个区块的磁搅和光源 | 无 |
 | `mcp__lf24__get_stirrer` | 读取磁搅目标/实际转速 | `block`: 1–6 或 `"all"` |
-| `mcp__lf24__set_stirrer` | 设置磁搅目标转速 | `block`、`channel`（0–3 或 `"all"`）、`rpm` |
+| `mcp__lf24__set_stirrer` | 设置磁搅目标转速 | `block`、`channel`（1–4 或 `"all"`）、`rpm` |
 | `mcp__lf24__get_lights` | 读取光源亮度 | `slave`: 1–6 或 `"all"` |
 | `mcp__lf24__set_lights` | 设置光源亮度 | `slave`、`channel`（`CH1`–`CH4` 或 `"all"`）、`value`（0–255，255 = 5000 mW） |
-| `mcp__lf24__set_channel` | 同时设置一个通道的磁搅转速和对应光源亮度 | `block`（1–6）、`channel`（搅拌 CH0–CH3）、`rpm`、`brightness`（0–255） |
+| `mcp__lf24__set_channel` | 同时设置同一区块同一通道的磁搅转速和光源亮度 | `block`（1–6）、`channel`（1–4）、`rpm`、`brightness`（0–255） |
 | `mcp__lf24__apply_all` | 设置整机：全部磁搅转速 + 全部光源亮度 | `rpm`、`brightness` |
 
-**通道对应关系：** 磁搅通道 `CH0–CH3` 与同一 Block 的光源 `CH1–CH4` 一一对应（`CH0→CH1`、`CH1→CH2`、`CH2→CH3`、`CH3→CH4`），光源从站号等于 Block 号。`set_channel` 会按此映射同时设置磁搅和对应光源。
+**区块与通道对应：** 每个区块的磁搅板和光源板都使用 `CH1–CH4`，相同编号为同一通道；光源板的 Modbus 从站号等于区块号。`set_channel` 同时设置同一区块、同一通道编号的磁搅和光源。
 
 **串口扫描与选择：** 先调用 `scan_ports` 查看端口和 `lf24` 探测结果，再调用 `select_port` 切换。切换只对当前 MCP 服务器进程生效，重启后回到 `LF24_PORT` 配置值；需要永久修改时运行 `python install.py --port COMx` 并重新加载插件。
 
@@ -65,8 +68,8 @@
 // 从站 2 的 CH2 亮度 150
 {"name": "set_lights", "arguments": {"slave": 2, "channel": "CH2", "value": 150}}
 
-// Block 1 CH0：磁搅 200 RPM，对应光源 255（满功率）
-{"name": "set_channel", "arguments": {"block": 1, "channel": 0, "rpm": 200, "brightness": 255}}
+// Block 1 CH1：磁搅 200 RPM，对应光源 255（满功率）
+{"name": "set_channel", "arguments": {"block": 1, "channel": 1, "rpm": 200, "brightness": 255}}
 
 // 整机 200 RPM，全部光源 255
 {"name": "apply_all", "arguments": {"rpm": 200, "brightness": 255}}
@@ -82,7 +85,9 @@
 
 ## 协议速查
 
-### 磁搅（ASCII）
+### 磁搅（ASCII，底层硬件帧）
+
+> 以下为磁搅板原始协议示例，通道编号是硬件使用的 CH0–CH3；MCP 对外统一为 CH1–CH4，并自动转换。
 
 ```text
 设置：7E:SET:CJ:<Block|all>:<CH|all>:<RPM>:E8
@@ -93,8 +98,8 @@
 示例：
 
 ```text
-7E:SET:CJ:1:0:1500:E8       Block 1 CH0 → 1500 RPM
-7E:SET:CJ:all:1:800:E8      所有 Block 的 CH1 → 800 RPM
+7E:SET:CJ:1:0:1500:E8       Block 1 硬件 CH0（MCP CH1）→ 1500 RPM
+7E:SET:CJ:all:1:800:E8      所有 Block 硬件 CH1（MCP CH2）→ 800 RPM
 7E:SET:CJ:1:all:1500:E8     Block 1 所有通道 → 1500 RPM
 7E:REQ:CJ:1:E8              读取 Block 1
 ```

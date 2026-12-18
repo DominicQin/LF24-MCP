@@ -2,10 +2,13 @@
 """LF24 parallel photochemical reactor MCP server (stdio, newline-delimited JSON-RPC).
 
 Hardware:
-  * 6 magnetic stirrer blocks (1-6), each with 4 channels CH0-CH3.
-    ASCII protocol on the shared serial port: "7E:...:E8\\r\\n".
-  * 6 light-source Modbus RTU slaves (1-6), each with 4 channels CH1-CH4
-    (Lux 1-4). Holding registers 0x0060-0x0063 hold brightness 0-255.
+  * 6 blocks (1-6). Each block has one magnetic stirrer board and one light
+    control board. Both boards have 4 channels CH1-CH4.
+  * Stirrer board: ASCII protocol on the shared serial port, "7E:...:E8\\r\\n".
+    Its low-level frames number channels CH0-CH3; the server converts them so
+    that all MCP inputs/outputs use CH1-CH4 (MCP CH1 = hardware CH0).
+  * Light board: Modbus RTU slave, with slave number equal to the block number.
+    Holding registers 0x0060-0x0063 hold brightness 0-255 for CH1-CH4.
     Function 0x03 reads, function 0x06 writes one register.
 
 Environment:
@@ -30,7 +33,7 @@ STIRRER_BLOCKS = range(1, 7)
 LIGHT_SLAVES = range(1, 7)
 LIGHT_BASE = 0x0060
 LIGHT_CHANNELS = ("CH1", "CH2", "CH3", "CH4")
-STIRRER_TO_LIGHT = {0: "CH1", 1: "CH2", 2: "CH3", 3: "CH4"}
+STIRRER_TO_LIGHT = {1: "CH1", 2: "CH2", 3: "CH3", 4: "CH4"}
 MIN_RPM = 200
 MAX_RPM = 3000
 COMMAND_GAP = 0.200
@@ -171,6 +174,14 @@ def _parse_stir_response(raw: bytes) -> dict[str, dict[str, int]]:
         channels[name] = {"target": target, "rpm": rpm}
     if not channels:
         raise ProtocolError(f"unparsable stirrer response: {raw!r}")
+    if "CH0" in channels:
+        remapped: dict[str, dict[str, int]] = {}
+        for name, value in channels.items():
+            if name.startswith("CH") and name[2:].isdigit():
+                remapped[f"CH{int(name[2:]) + 1}"] = value
+            else:
+                remapped[name] = value
+        channels = remapped
     return channels
 
 
@@ -238,9 +249,9 @@ def _norm_channel(value: Any) -> Any:
     try:
         n = int(value)
     except (TypeError, ValueError):
-        raise ProtocolError(f"channel must be 0-3 or 'all', got {value!r}")
-    if n not in range(4):
-        raise ProtocolError(f"channel must be 0-3 or 'all', got {value!r}")
+        raise ProtocolError(f"channel must be 1-4 or 'all', got {value!r}")
+    if n not in range(1, 5):
+        raise ProtocolError(f"channel must be 1-4 or 'all', got {value!r}")
     return n
 
 
@@ -312,7 +323,8 @@ def _stir_get(ser: serial.Serial, block: Any) -> dict[str, Any]:
 
 def _stir_set(ser: serial.Serial, block: Any, channel: Any, rpm: int) -> dict[str, Any]:
     block_text = "all" if block == "all" else str(block)
-    channel_text = "all" if channel == "all" else str(channel)
+    # MCP exposes CH1-CH4; the stirrer board's wire protocol uses CH0-CH3.
+    channel_text = "all" if channel == "all" else str(int(channel) - 1)
     command = f"SET:CJ:{block_text}:{channel_text}:{rpm}:"
     frame = b"7E:" + command.encode("ascii") + b"E8"
     _pace()
@@ -460,7 +472,7 @@ def tool_set_channel(args: dict[str, Any]) -> dict[str, Any]:
     block = _norm_block(args.get("block"))
     channel = _norm_channel(args.get("channel"))
     if block == "all" or channel == "all":
-        raise ProtocolError("set_channel requires one block (1-6) and one stirrer channel (0-3)")
+        raise ProtocolError("set_channel requires one block (1-6) and one channel (1-4)")
     rpm = _norm_rpm(args.get("rpm"))
     brightness = _norm_int(args.get("brightness"), "brightness", 0, 255)
     light_channel = STIRRER_TO_LIGHT[channel]
@@ -485,6 +497,51 @@ def tool_apply_all(args: dict[str, Any]) -> dict[str, Any]:
     return {"stirrer": stir, "lights": lights}
 
 
+def tool_get_device_guide(_args: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "device": "LF24 parallel photochemical reactor",
+        "topology": (
+            "6 blocks (1-6). Each block consists of one magnetic stirrer board and "
+            "one light control board. Each board has 4 channels CH1-CH4. "
+            "The light control board of block N is Modbus slave N."
+        ),
+        "channels": (
+            "All MCP inputs and outputs use CH1-CH4. The stirrer board's raw serial "
+            "protocol internally numbers its channels CH0-CH3; the MCP server converts "
+            "automatically (MCP CH1 = hardware CH0, ..., MCP CH4 = hardware CH3)."
+        ),
+        "ranges": {
+            "stirrer_rpm": "0 (off) or 200-3000; 1-199 and values above 3000 are rejected",
+            "light_brightness": "0-255; 0 = off, 255 = full power (5000 mW per light source)",
+        },
+        "timing": "At least 200 ms between consecutive serial commands; the server enforces this.",
+        "tools": {
+            "scan_ports": "List serial ports and probe each for the LF24.",
+            "select_port": "Switch the active serial port for this server process.",
+            "get_status": "Read all 6 blocks (stirrer target/actual RPM and light brightness).",
+            "get_stirrer": "Read stirrer RPM for one block or all blocks.",
+            "set_stirrer": "Set stirrer target RPM: block, channel (CH1-CH4 or 'all'), rpm.",
+            "get_lights": "Read light brightness for one light slave or all slaves.",
+            "set_lights": "Set brightness: slave, channel (CH1-CH4 or 'all'), value (0-255).",
+            "set_channel": "Set one channel's stirrer RPM and paired light brightness together.",
+            "apply_all": "Set every stirrer channel to rpm and every light channel to brightness.",
+        },
+        "workflows": [
+            "Read current state: get_status",
+            "Set Block 1 CH2 stirrer to 200 RPM and its light to 255: set_channel(block=1, channel=2, rpm=200, brightness=255)",
+            "Set only stirrers: set_stirrer(block='all', channel='all', rpm=200)",
+            "Set only lights: set_lights(slave='all', channel='all', value=255)",
+            "Set whole machine: apply_all(rpm=200, brightness=255)",
+            "Find the device port: scan_ports(); then select_port(port='COM3')",
+        ],
+        "safety": (
+            "Stirrer RPM and light brightness change physical motion/output immediately. "
+            "Confirm ambiguous targets with the user. The serial port is shared by the "
+            "stirrer and light boards and must not be opened by another process at the same time."
+        ),
+    }
+
+
 # ---------------------------------------------------------------------------
 # MCP protocol
 # ---------------------------------------------------------------------------
@@ -492,9 +549,17 @@ def tool_apply_all(args: dict[str, Any]) -> dict[str, Any]:
 TOOLS = [
     {
         "name": "get_status",
-        "description": "Read every magnetic stirrer block (1-6, CH0-CH3) and every light slave (1-6, CH1-CH4) of the LF24 reactor. Read-only.",
+        "description": "Read every block (1-6) of the LF24 reactor: stirrer channels CH1-CH4 (target/actual RPM) and light channels CH1-CH4 (brightness). Read-only.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": {"title": "Read LF24 status", "readOnlyHint": True,
+                        "destructiveHint": False, "idempotentHint": True,
+                        "openWorldHint": False},
+    },
+    {
+        "name": "get_device_guide",
+        "description": "Return the LF24 device topology and operation guide: 6 blocks, each with one stirrer board and one light board, channels CH1-CH4, value ranges, timing, tools, workflows, and safety notes. Read-only.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": {"title": "Read LF24 operation guide", "readOnlyHint": True,
                         "destructiveHint": False, "idempotentHint": True,
                         "openWorldHint": False},
     },
@@ -534,7 +599,7 @@ TOOLS = [
     },
     {
         "name": "get_stirrer",
-        "description": "Read target and actual RPM for the magnetic stirrer channels of one block or all blocks.",
+        "description": "Read target and actual RPM for stirrer channels CH1-CH4 of one block or all blocks.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -552,7 +617,7 @@ TOOLS = [
     },
     {
         "name": "set_stirrer",
-        "description": "Set the target RPM of magnetic stirrer channels and verify the readback. This starts or changes physical rotation.",
+        "description": "Set the target RPM of stirrer channels CH1-CH4 and verify the readback. This starts or changes physical rotation.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -562,8 +627,8 @@ TOOLS = [
                               {"type": "string", "enum": ["all"]}],
                 },
                 "channel": {
-                    "description": "Channel 0-3, or 'all' for every channel of the selected blocks.",
-                    "anyOf": [{"type": "integer", "minimum": 0, "maximum": 3},
+                    "description": "Channel 1-4, or 'all' for every channel of the selected blocks.",
+                    "anyOf": [{"type": "integer", "minimum": 1, "maximum": 4},
                               {"type": "string", "enum": ["all"]}],
                 },
                 "rpm": {
@@ -599,14 +664,14 @@ TOOLS = [
     },
     {
         "name": "set_channel",
-        "description": "Set one reactor channel: stirrer RPM and the corresponding light brightness together. Stirrer channel 0-3 maps to light channel CH1-CH4 on the same block (light slave = block). Verifies both readbacks. Changes physical motion and light output.",
+        "description": "Set one reactor channel: stirrer RPM and the corresponding light brightness together. Channel CH1-CH4 on the same block (light slave = block). Verifies both readbacks. Changes physical motion and light output.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "block": {"type": "integer", "minimum": 1, "maximum": 6,
                           "description": "Block number 1-6."},
-                "channel": {"type": "integer", "minimum": 0, "maximum": 3,
-                            "description": "Stirrer channel 0-3; maps to light CH1-CH4."},
+                "channel": {"type": "integer", "minimum": 1, "maximum": 4,
+                            "description": "Channel 1-4; the same-numbered light channel is changed."},
                 "rpm": {
                     "anyOf": [{"type": "integer", "const": 0},
                               {"type": "integer", "minimum": MIN_RPM, "maximum": MAX_RPM}],
@@ -670,6 +735,7 @@ TOOLS = [
 
 DISPATCH = {
     "get_status": tool_get_status,
+    "get_device_guide": tool_get_device_guide,
     "scan_ports": tool_scan_ports,
     "select_port": tool_select_port,
     "get_stirrer": tool_get_stirrer,
@@ -684,15 +750,17 @@ INSTRUCTIONS = """\
 LF24 parallel photochemical reactor connected on a serial port (default COM3, 115200 8N1).
 
 Hardware layout:
-- Magnetic stirrers: 6 blocks (1-6); each block has 4 channels CH0-CH3. Commands are ASCII frames 7E:...:E8.
-- Light source: 6 Modbus RTU slaves (1-6); each slave has 4 channels CH1-CH4 with brightness registers 0x0060-0x0063 (0-255).
+- 6 blocks (1-6). Each block contains one magnetic stirrer board and one light control board.
+- Both boards have 4 channels CH1-CH4. MCP uses CH1-CH4 everywhere; the stirrer board's raw protocol internally uses CH0-CH3 and the server converts (MCP CH1 = hardware CH0).
+- The light board of block N is Modbus slave N; brightness registers are 0x0060-0x0063 (0-255).
 
 Tool selection:
+- Use get_device_guide for the full device topology, ranges, workflows, and tool descriptions.
 - Use scan_ports to list serial ports and probe each for the LF24 (read-only).
 - Use select_port to switch the active serial port for all subsequent calls in this server process; the selection resets to LF24_PORT on restart.
 - Read current state with get_status, get_stirrer, or get_lights.
 - Change one part with set_stirrer or set_lights; use "all" for every block/slave/channel.
-- Use set_channel to change one channel's stirrer RPM and its paired light brightness together. Stirrer channels CH0-CH3 map to light channels CH1-CH4 on the same block (light slave = block).
+- Use set_channel to change one channel's stirrer RPM and the same-numbered light channel brightness together on a block (light slave = block).
 - Use apply_all to set the whole machine in one call (all stirrers + all lights).
 - The set tools read back the device registers and return confirmation; if a device is offline they report the error.
 
