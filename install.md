@@ -2,12 +2,12 @@
 
 本目录是一个可直接拉取、安装和运行的 LF24 平行光化学反应器 MCP 服务包。拉取后，任何支持 MCP 的智能体都可以通过 `mcp__lf24__*` 工具读取和操作设备。
 
-> 将示例中的 `<YOUR_REPO_URL>` 替换为实际 Git 仓库地址。
+仓库地址：<https://github.com/DominicQin/LF24-MCP>
 
 ## 1. 快速开始
 
 ```powershell
-git clone <YOUR_REPO_URL> lf24-mcp
+git clone https://github.com/DominicQin/LF24-MCP.git lf24-mcp
 cd lf24-mcp
 python -m pip install -r requirements.txt
 python install.py --port COM3
